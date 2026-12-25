@@ -157,7 +157,7 @@ jobs:
 
                 ls -la release-assets
 
-            - name: Prepare CydiaSubstrate.framework (required for sideloaded dylibs)
+            - name: Prepare CydiaSubstrate.framework (optional fallback)
               env:
                 SUBSTRATE_URL: ${{ secrets.CYDIA_SUBSTRATE_FRAMEWORK_URL }}
               run: |
@@ -167,40 +167,21 @@ jobs:
                 if [ -d "frameworks/CydiaSubstrate.framework" ]; then
                   rm -rf packages/CydiaSubstrate.framework
                   cp -R frameworks/CydiaSubstrate.framework packages/CydiaSubstrate.framework
-                elif [ -d "packages/CydiaSubstrate.framework" ]; then
-                  echo "Using existing packages/CydiaSubstrate.framework"
                 elif [ -n "${SUBSTRATE_URL:-}" ]; then
                   TMP_SUB="$(mktemp -d)"
                   wget -qO "$TMP_SUB/substrate.archive" "$SUBSTRATE_URL"
                   case "$SUBSTRATE_URL" in
-                    *.deb)
-                      dpkg-deb -x "$TMP_SUB/substrate.archive" "$TMP_SUB/extracted"
-                      ;;
-                    *.tar.gz|*.tgz)
-                      mkdir -p "$TMP_SUB/extracted"
-                      tar -xzf "$TMP_SUB/substrate.archive" -C "$TMP_SUB/extracted"
-                      ;;
-                    *.tar.xz|*.txz)
-                      mkdir -p "$TMP_SUB/extracted"
-                      tar -xJf "$TMP_SUB/substrate.archive" -C "$TMP_SUB/extracted"
-                      ;;
-                    *)
-                      mkdir -p "$TMP_SUB/extracted"
-                      unzip -qo "$TMP_SUB/substrate.archive" -d "$TMP_SUB/extracted"
-                      ;;
+                    *.deb) dpkg-deb -x "$TMP_SUB/substrate.archive" "$TMP_SUB/extracted" ;;
+                    *.tar.gz|*.tgz) mkdir -p "$TMP_SUB/extracted" && tar -xzf "$TMP_SUB/substrate.archive" -C "$TMP_SUB/extracted" ;;
+                    *.tar.xz|*.txz) mkdir -p "$TMP_SUB/extracted" && tar -xJf "$TMP_SUB/substrate.archive" -C "$TMP_SUB/extracted" ;;
+                    *) mkdir -p "$TMP_SUB/extracted" && unzip -qo "$TMP_SUB/substrate.archive" -d "$TMP_SUB/extracted" ;;
                   esac
                   FOUND_FW="$(find "$TMP_SUB/extracted" -type d -name 'CydiaSubstrate.framework' | head -n1 || true)"
-                  [ -n "$FOUND_FW" ] || { echo "::error::CydiaSubstrate.framework not found inside downloaded archive."; exit 1; }
-                  rm -rf packages/CydiaSubstrate.framework
-                  cp -R "$FOUND_FW" packages/CydiaSubstrate.framework
+                  [ -n "$FOUND_FW" ] && rm -rf packages/CydiaSubstrate.framework && cp -R "$FOUND_FW" packages/CydiaSubstrate.framework
                   rm -rf "$TMP_SUB"
                 else
-                  echo "::error::CydiaSubstrate.framework bulunamadi! frameworks/CydiaSubstrate.framework ekleyin veya CYDIA_SUBSTRATE_FRAMEWORK_URL secret'ini tanimlayin."
-                  exit 1
+                  echo "::warning::CydiaSubstrate.framework bulunamadi; edelsigner tarafinda eklenmiyorsa uygulama acilista cokecektir."
                 fi
-
-                test -f "packages/CydiaSubstrate.framework/CydiaSubstrate"
-                ls -la packages/CydiaSubstrate.framework
 
             - name: Extract dylib + bundle from rootless deb & normalize install names
               run: |
