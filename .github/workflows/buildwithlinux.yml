@@ -252,7 +252,18 @@ jobs:
                         if cmd.command == lief.MachO.LoadCommand.TYPE.RPATH
                     }
                     if rpath not in existing:
-                        binary.add(lief.MachO.RPathCommand(rpath))
+                        command = None
+                        if hasattr(lief.MachO.RPathCommand, "create"):
+                            command = lief.MachO.RPathCommand.create(rpath)
+                        if command is None:
+                            try:
+                                command = lief.MachO.RPathCommand(rpath)
+                            except TypeError:
+                                raise RuntimeError(
+                                    f"Unsupported lief MachO RPathCommand API for {rpath}"
+                                )
+                        if command is not None:
+                            binary.add(command)
 
                 def ensure_dylib(binary, load_path):
                     if not any(lib.name == load_path for lib in binary.libraries):
