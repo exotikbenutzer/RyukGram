@@ -78,7 +78,7 @@ jobs:
                 fi
 
             - name: Checkout
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
 
             - name: Set up Python
               uses: actions/setup-python@v5
@@ -90,7 +90,7 @@ jobs:
                 set -euo pipefail
                 sudo apt-get update
                 sudo apt-get install -y --no-install-recommends \
-                  dpkg wget unzip zip jq ca-certificates
+                  dpkg wget unzip zip jq ca-certificates tar
                 python3 -m pip install --upgrade pip
                 pip install lief
 
@@ -110,15 +110,11 @@ jobs:
                 [ -n "$TAG" ] || { echo "::error::Could not resolve release tag."; exit 1; }
                 VERSION="${TAG#v}"
                 SUF=""; [ "$INPUT_TARGET" = "410" ] && SUF="-410"
-                {
-                  echo "tag=${TAG}"
-                  echo "version=${VERSION}"
-                } >> "$GITHUB_OUTPUT"
-                {
-                  echo "TAG=${TAG}"
-                  echo "VERSION=${VERSION}"
-                  echo "SUF=${SUF}"
-                } >> "$GITHUB_ENV"
+                echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+                echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+                echo "TAG=${TAG}" >> "$GITHUB_ENV"
+                echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+                echo "SUF=${SUF}" >> "$GITHUB_ENV"
                 echo "Using release tag: ${TAG} (version ${VERSION}${SUF})"
 
             - name: Download release assets (rootless deb + injection dylibs)
@@ -135,7 +131,7 @@ jobs:
                   DEBP="RyukGram_*_rootless.deb"
                 fi
                 gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets --pattern "$DEBP"
-                DEB="$(find release-assets -maxdepth 1 -type f -name "$DEBP" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
+                DEB="$(ls -t release-assets/$DEBP 2>/dev/null | head -n1 || true)"
                 [ -n "$DEB" ] || { echo "::error::Rootless .deb ($DEBP) not found in release $TAG."; exit 1; }
                 echo "DEB=${DEB}" >> "$GITHUB_ENV"
 
@@ -146,7 +142,7 @@ jobs:
                 if [ "${{ inputs.build_sideload }}" = "true" ]; then
                   gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets \
                     --pattern "zxPluginsInject_v*.dylib"
-                  ZX_DYLIB="$(find release-assets -maxdepth 1 -type f -name 'zxPluginsInject_v*.dylib' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
+                  ZX_DYLIB="$(ls -t release-assets/zxPluginsInject_v*.dylib 2>/dev/null | head -n1 || true)"
                   [ -n "$ZX_DYLIB" ] || { echo "::error::zxPluginsInject dylib not found in release $TAG (enable include_zxinject when releasing)."; exit 1; }
                   echo "ZX_DYLIB=${ZX_DYLIB}" >> "$GITHUB_ENV"
                 fi
@@ -154,12 +150,57 @@ jobs:
                 if [ "${{ inputs.build_noplugins }}" = "true" ]; then
                   gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets \
                     --pattern "NoPluginsPatch_v*.dylib"
-                  NP_DYLIB="$(find release-assets -maxdepth 1 -type f -name 'NoPluginsPatch_v*.dylib' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
+                  NP_DYLIB="$(ls -t release-assets/NoPluginsPatch_v*.dylib 2>/dev/null | head -n1 || true)"
                   [ -n "$NP_DYLIB" ] || { echo "::error::NoPluginsPatch dylib not found in release $TAG (enable include_noplugins_patch when releasing)."; exit 1; }
                   echo "NP_DYLIB=${NP_DYLIB}" >> "$GITHUB_ENV"
                 fi
 
-                find release-assets -maxdepth 1 -type f -printf '%f\n' | sort
+                ls -la release-assets
+
+            - name: Prepare CydiaSubstrate.framework (required for sideloaded dylibs)
+              env:
+                SUBSTRATE_URL: ${{ secrets.CYDIA_SUBSTRATE_FRAMEWORK_URL }}
+              run: |
+                set -euo pipefail
+                mkdir -p packages
+
+                if [ -d "frameworks/CydiaSubstrate.framework" ]; then
+                  rm -rf packages/CydiaSubstrate.framework
+                  cp -R frameworks/CydiaSubstrate.framework packages/CydiaSubstrate.framework
+                elif [ -d "packages/CydiaSubstrate.framework" ]; then
+                  echo "Using existing packages/CydiaSubstrate.framework"
+                elif [ -n "${SUBSTRATE_URL:-}" ]; then
+                  TMP_SUB="$(mktemp -d)"
+                  wget -qO "$TMP_SUB/substrate.archive" "$SUBSTRATE_URL"
+                  case "$SUBSTRATE_URL" in
+                    *.deb)
+                      dpkg-deb -x "$TMP_SUB/substrate.archive" "$TMP_SUB/extracted"
+                      ;;
+                    *.tar.gz|*.tgz)
+                      mkdir -p "$TMP_SUB/extracted"
+                      tar -xzf "$TMP_SUB/substrate.archive" -C "$TMP_SUB/extracted"
+                      ;;
+                    *.tar.xz|*.txz)
+                      mkdir -p "$TMP_SUB/extracted"
+                      tar -xJf "$TMP_SUB/substrate.archive" -C "$TMP_SUB/extracted"
+                      ;;
+                    *)
+                      mkdir -p "$TMP_SUB/extracted"
+                      unzip -qo "$TMP_SUB/substrate.archive" -d "$TMP_SUB/extracted"
+                      ;;
+                  esac
+                  FOUND_FW="$(find "$TMP_SUB/extracted" -type d -name 'CydiaSubstrate.framework' | head -n1 || true)"
+                  [ -n "$FOUND_FW" ] || { echo "::error::CydiaSubstrate.framework not found inside downloaded archive."; exit 1; }
+                  rm -rf packages/CydiaSubstrate.framework
+                  cp -R "$FOUND_FW" packages/CydiaSubstrate.framework
+                  rm -rf "$TMP_SUB"
+                else
+                  echo "::error::CydiaSubstrate.framework bulunamadi! frameworks/CydiaSubstrate.framework ekleyin veya CYDIA_SUBSTRATE_FRAMEWORK_URL secret'ini tanimlayin."
+                  exit 1
+                fi
+
+                test -f "packages/CydiaSubstrate.framework/CydiaSubstrate"
+                ls -la packages/CydiaSubstrate.framework
 
             - name: Extract dylib + bundle from rootless deb & normalize install names
               run: |
@@ -209,12 +250,34 @@ jobs:
                             if "CydiaSubstrate" in lib.name:
                                 print(f"[normalize] {path}: {lib.name} -> {substrate_target}")
                                 lib.name = substrate_target
+                            elif "/var/jb/" in lib.name or ".jbroot" in lib.name:
+                                print(f"[warn-dep] {path}: {lib.name}")
                     fat.write(path)
+
+                sub_bin = "packages/CydiaSubstrate.framework/CydiaSubstrate"
+                if os.path.exists(sub_bin):
+                    fat = lief.MachO.parse(sub_bin)
+                    if fat is not None:
+                        binaries = list(fat) if hasattr(fat, "__iter__") else [fat]
+                        for b in binaries:
+                            if b.has(lief.MachO.LoadCommand.TYPE.ID_DYLIB):
+                                cmd = b.get(lief.MachO.LoadCommand.TYPE.ID_DYLIB)
+                                cmd.name = substrate_target
+                        fat.write(sub_bin)
+
+                for path, _ in targets:
+                    if not os.path.exists(path):
+                        continue
+                    fat = lief.MachO.parse(path)
+                    binaries = list(fat) if hasattr(fat, "__iter__") else [fat]
+                    print(f"=== libs: {path} ===")
+                    for b in binaries:
+                        print([l.name for l in b.libraries])
                 PY
 
                 rm -rf "$STAGE"
-                find packages -maxdepth 2 -printf '%p\n' | sort
-                find packages/RyukGram.bundle -maxdepth 1 -printf '%f\n' | sort | head -20
+                ls -la packages
+                ls -la packages/RyukGram.bundle | head -20
 
             - name: Prepare Instagram IPA
               env:
@@ -249,7 +312,7 @@ jobs:
                   echo "::warning::Could not read the version from the IPA; keeping IG_VER=${IG_VER}"
                 fi
 
-                find packages -maxdepth 1 -printf '%p\n' | sort
+                ls -la packages
 
             - name: Patch helper (lief + plistlib)
               run: |
@@ -315,7 +378,6 @@ jobs:
                     main_bin = os.path.join(app_dir, app_name)
                     info_plist = os.path.join(app_dir, "Info.plist")
 
-                    # Update Info.plist
                     with open(info_plist, "rb") as f:
                         plist = plistlib.load(f)
                     if dup_name:
@@ -327,23 +389,20 @@ jobs:
                     with open(info_plist, "wb") as f:
                         plistlib.dump(plist, f)
 
-                    # Copy RyukGram.bundle if present
                     bundle_src = "packages/RyukGram.bundle"
                     if os.path.isdir(bundle_src):
                         dst_bundle = os.path.join(app_dir, "RyukGram.bundle")
                         shutil.rmtree(dst_bundle, ignore_errors=True)
                         shutil.copytree(bundle_src, dst_bundle)
 
-                    # Copy dylibs & CydiaSubstrate.framework to Frameworks/
                     fw_dir = os.path.join(app_dir, "Frameworks")
                     os.makedirs(fw_dir, exist_ok=True)
 
-                    for sub_src in ("packages/CydiaSubstrate.framework", "frameworks/CydiaSubstrate.framework"):
-                        if os.path.isdir(sub_src):
-                            dst_sub = os.path.join(fw_dir, "CydiaSubstrate.framework")
-                            shutil.rmtree(dst_sub, ignore_errors=True)
-                            shutil.copytree(sub_src, dst_sub)
-                            break
+                    sub_src = "packages/CydiaSubstrate.framework"
+                    if os.path.isdir(sub_src):
+                        dst_sub = os.path.join(fw_dir, "CydiaSubstrate.framework")
+                        shutil.rmtree(dst_sub, ignore_errors=True)
+                        shutil.copytree(sub_src, dst_sub)
 
                     load_paths = []
                     for d in dylib_paths:
@@ -353,7 +412,6 @@ jobs:
                         shutil.copy2(d, os.path.join(fw_dir, base))
                         load_paths.append(f"@rpath/{base}")
 
-                    # Extensions handling
                     if mode == "sideload":
                         appex_src = "extensions/OpenInstagramSafariExtension.appex"
                         if os.path.isdir(appex_src):
@@ -369,11 +427,9 @@ jobs:
                                     shutil.rmtree(os.path.join(root, d), ignore_errors=True)
                                     dirs.remove(d)
 
-                    # Inject into main binary
                     if os.path.exists(main_bin) and load_paths:
                         patch_macho(main_bin, load_paths)
 
-                    # Repack IPA
                     tmp_zip = "/tmp/repacked.ipa"
                     if os.path.exists(tmp_zip):
                         os.remove(tmp_zip)
@@ -403,7 +459,7 @@ jobs:
                   "$DUP_NAME" \
                   packages/RyukGram.dylib \
                   packages/zxPluginsInject.dylib
-                find packages -maxdepth 1 -printf '%p\n' | sort
+                ls -la packages
 
             - name: Build no-plugins IPA (lief + NoPluginsPatch, appex stripped)
               if: ${{ inputs.build_noplugins }}
@@ -423,16 +479,16 @@ jobs:
                   "$DUP_NAME" \
                   packages/RyukGram.dylib \
                   packages/NoPluginsPatch.dylib
-                find packages -maxdepth 1 -printf '%p\n' | sort
+                ls -la packages
 
-            - name: Package Built IPA as Artifact
+            - name: Package Built IPA as Artifact & Verify Contents
               id: package_ipa
               if: ${{ success() }}
               run: |
                 set -euo pipefail
 
-                IPA_PATH="$(find . -maxdepth 4 -name '*.ipa' -type f -size +1M -printf '%T@ %p\n' 2>/dev/null \
-                  | sort -nr | head -n1 | cut -d' ' -f2-)"
+                IPA_PATH="$(find . -maxdepth 4 -name '*.ipa' -type f -size +1M -print0 2>/dev/null \
+                  | xargs -0 ls -t 2>/dev/null | head -n 1 || true)"
 
                 if [ -z "${IPA_PATH:-}" ] || [ ! -s "$IPA_PATH" ]; then
                   echo "::error::Derlenmis veya hazirlanmis gecerli bir .ipa dosyasi bulunamadi!"
@@ -440,6 +496,8 @@ jobs:
                 fi
 
                 unzip -tq "$IPA_PATH" >/dev/null
+                unzip -Z1 "$IPA_PATH" | grep -E 'Payload/[^/]+\.app/Frameworks/RyukGram\.dylib$' >/dev/null
+                unzip -Z1 "$IPA_PATH" | grep -E 'Payload/[^/]+\.app/Frameworks/CydiaSubstrate\.framework/CydiaSubstrate$' >/dev/null
 
                 rm -rf dispatch_bundle
                 mkdir -p dispatch_bundle
