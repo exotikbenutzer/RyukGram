@@ -1,0 +1,498 @@
+name: Build sideloaded IPA from Release Assets (Linux)
+
+on:
+    workflow_dispatch:
+        inputs:
+            decrypted_instagram_url:
+                description: "Decrypted Instagram IPA — direct URL"
+                default: ""
+                required: true
+                type: string
+            target:
+                description: "Instagram version (410 needs a 410.x IPA above)"
+                default: "latest"
+                required: false
+                type: choice
+                options:
+                    - "latest"
+                    - "410"
+            build_sideload:
+                description: "Sideload IPA — with plugins"
+                default: true
+                required: false
+                type: boolean
+            build_noplugins:
+                description: "No-plugins IPA — any sideloader / free account"
+                default: false
+                required: false
+                type: boolean
+            dup_bundle_id:
+                description: "Bundle id (no-plugins only, blank = com.burbn.instagram)"
+                default: ""
+                required: false
+                type: string
+            dup_name:
+                description: "App name on Home Screen (blank = Instagram)"
+                default: ""
+                required: false
+                type: string
+            release_tag:
+                description: "Release tag (blank = latest)"
+                default: ""
+                required: false
+                type: string
+            upload_artifact:
+                description: "Upload the built IPA"
+                default: true
+                required: false
+                type: boolean
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    UPSTREAM_REPO: faroukbmiled/RyukGram
+
+jobs:
+    build:
+        name: Build RyukGram from Release
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+
+        steps:
+            - name: Validate selection
+              env:
+                DUP_ID: ${{ inputs.dup_bundle_id }}
+              run: |
+                set -euo pipefail
+                if [ "${{ inputs.build_sideload }}" != "true" ] && \
+                   [ "${{ inputs.build_noplugins }}" != "true" ]; then
+                  echo "::error::Select at least one of build_sideload / build_noplugins."
+                  exit 1
+                fi
+                if [ -n "$DUP_ID" ] && [ "${{ inputs.build_noplugins }}" != "true" ]; then
+                  echo "::error::A dup bundle id needs the no-plugins build. Enable build_noplugins."
+                  exit 1
+                fi
+
+            - name: Checkout
+              uses: actions/checkout@v7
+
+            - name: Set up Python
+              uses: actions/setup-python@v5
+              with:
+                python-version: "3.11"
+
+            - name: Install Dependencies (Ubuntu)
+              run: |
+                set -euo pipefail
+                sudo apt-get update
+                sudo apt-get install -y --no-install-recommends \
+                  dpkg wget unzip zip jq ca-certificates
+                python3 -m pip install --upgrade pip
+                pip install lief
+
+            - name: Resolve release tag
+              id: tag
+              env:
+                GH_TOKEN: ${{ github.token }}
+                INPUT_TAG: ${{ inputs.release_tag }}
+                INPUT_TARGET: ${{ inputs.target }}
+              run: |
+                set -euo pipefail
+                if [ -n "$INPUT_TAG" ]; then
+                  TAG="$INPUT_TAG"
+                else
+                  TAG="$(gh release view --repo "$UPSTREAM_REPO" --json tagName -q .tagName)"
+                fi
+                [ -n "$TAG" ] || { echo "::error::Could not resolve release tag."; exit 1; }
+                VERSION="${TAG#v}"
+                SUF=""; [ "$INPUT_TARGET" = "410" ] && SUF="-410"
+                echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+                echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+                echo "TAG=${TAG}" >> "$GITHUB_ENV"
+                echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+                echo "SUF=${SUF}" >> "$GITHUB_ENV"
+                echo "Using release tag: ${TAG} (version ${VERSION}${SUF})"
+
+            - name: Download release assets (rootless deb + injection dylibs)
+              env:
+                GH_TOKEN: ${{ github.token }}
+                TARGET: ${{ inputs.target }}
+              run: |
+                set -euo pipefail
+                mkdir -p packages release-assets
+
+                if [ "$TARGET" = "410" ]; then
+                  DEBP="RyukGram-410_*_rootless.deb"
+                else
+                  DEBP="RyukGram_*_rootless.deb"
+                fi
+                gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets --pattern "$DEBP"
+                DEB="$(ls -t release-assets/$DEBP 2>/dev/null | head -n1 || true)"
+                [ -n "$DEB" ] || { echo "::error::Rootless .deb ($DEBP) not found in release $TAG."; exit 1; }
+                echo "DEB=${DEB}" >> "$GITHUB_ENV"
+
+                IG_VER="$(basename "$DEB" | sed -nE 's/.*_IG(.*)_rootless\.deb$/\1/p')"
+                [ -n "$IG_VER" ] || IG_VER=unknown
+                echo "IG_VER=${IG_VER}" >> "$GITHUB_ENV"
+
+                if [ "${{ inputs.build_sideload }}" = "true" ]; then
+                  gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets \
+                    --pattern "zxPluginsInject_v*.dylib"
+                  ZX_DYLIB="$(ls -t release-assets/zxPluginsInject_v*.dylib 2>/dev/null | head -n1 || true)"
+                  [ -n "$ZX_DYLIB" ] || { echo "::error::zxPluginsInject dylib not found in release $TAG (enable include_zxinject when releasing)."; exit 1; }
+                  echo "ZX_DYLIB=${ZX_DYLIB}" >> "$GITHUB_ENV"
+                fi
+
+                if [ "${{ inputs.build_noplugins }}" = "true" ]; then
+                  gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets \
+                    --pattern "NoPluginsPatch_v*.dylib"
+                  NP_DYLIB="$(ls -t release-assets/NoPluginsPatch_v*.dylib 2>/dev/null | head -n1 || true)"
+                  [ -n "$NP_DYLIB" ] || { echo "::error::NoPluginsPatch dylib not found in release $TAG (enable include_noplugins_patch when releasing)."; exit 1; }
+                  echo "NP_DYLIB=${NP_DYLIB}" >> "$GITHUB_ENV"
+                fi
+
+                ls -la release-assets
+
+            - name: Extract dylib + bundle from rootless deb & normalize install names
+              run: |
+                set -euo pipefail
+                STAGE="$(mktemp -d)"
+                dpkg-deb -x "$DEB" "$STAGE"
+
+                DYLIB_SRC="$(find "$STAGE" -type f -name 'RyukGram.dylib' | head -1)"
+                BUNDLE_SRC="$(find "$STAGE" -type d -name 'RyukGram.bundle' | head -1)"
+                [ -n "$DYLIB_SRC" ] || { echo "::error::RyukGram.dylib not found in deb."; exit 1; }
+                [ -n "$BUNDLE_SRC" ] || { echo "::error::RyukGram.bundle not found in deb."; exit 1; }
+
+                cp "$DYLIB_SRC" packages/RyukGram.dylib
+                rm -rf packages/RyukGram.bundle
+                cp -R "$BUNDLE_SRC" packages/RyukGram.bundle
+
+                if [ "${{ inputs.build_sideload }}" = "true" ]; then
+                  cp "$ZX_DYLIB" packages/zxPluginsInject.dylib
+                fi
+
+                if [ "${{ inputs.build_noplugins }}" = "true" ]; then
+                  cp "$NP_DYLIB" packages/NoPluginsPatch.dylib
+                fi
+
+                python3 - <<'PY'
+                import os, lief
+
+                targets = [
+                    ("packages/RyukGram.dylib", "@rpath/RyukGram.dylib"),
+                    ("packages/zxPluginsInject.dylib", "@rpath/zxPluginsInject.dylib"),
+                    ("packages/NoPluginsPatch.dylib", "@rpath/NoPluginsPatch.dylib"),
+                ]
+                for path, install_name in targets:
+                    if not os.path.exists(path):
+                        continue
+                    fat = lief.MachO.parse(path)
+                    if fat is None:
+                        continue
+                    binaries = list(fat) if hasattr(fat, "__iter__") else [fat]
+                    for b in binaries:
+                        if b.has(lief.MachO.LoadCommand.TYPE.ID_DYLIB):
+                            cmd = b.get(lief.MachO.LoadCommand.TYPE.ID_DYLIB)
+                            cmd.name = install_name
+                    fat.write(path)
+                PY
+
+                rm -rf "$STAGE"
+                ls -la packages
+                ls -la packages/RyukGram.bundle | head -20
+
+            - name: Prepare Instagram IPA
+              env:
+                Instagram_URL: ${{ inputs.decrypted_instagram_url }}
+              run: |
+                set -euo pipefail
+                [ -n "$Instagram_URL" ] || { echo "::error::decrypted_instagram_url is required."; exit 1; }
+                wget "$Instagram_URL" --no-verbose -O packages/com.burbn.instagram.ipa
+
+                PLIST="$(unzip -Z1 packages/com.burbn.instagram.ipa 'Payload/*.app/Info.plist' 2>/dev/null | awk -F/ 'NF==3' | head -1 || true)"
+                IPA_VER=""
+                if [ -n "$PLIST" ]; then
+                  STAGE="$(mktemp -d)"
+                  unzip -qo -j packages/com.burbn.instagram.ipa "$PLIST" -d "$STAGE"
+                  IPA_VER="$(python3 - "$STAGE/Info.plist" <<'PY'
+import plistlib, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = plistlib.load(f)
+    ver = data.get("CFBundleShortVersionString") or data.get("CFBundleVersion") or ""
+    print(ver)
+except Exception:
+    pass
+PY
+)"
+                  rm -rf "$STAGE"
+                fi
+                if [ -n "$IPA_VER" ]; then
+                  echo "IG_VER=${IPA_VER}" >> "$GITHUB_ENV"
+                  echo "IG version from IPA: ${IPA_VER} (deb said ${IG_VER})"
+                else
+                  echo "::warning::Could not read the version from the IPA; keeping IG_VER=${IG_VER}"
+                fi
+
+                ls -la packages
+
+            - name: Patch helper (lief + plistlib)
+              run: |
+                cat <<'PY' > /tmp/patch_ipa.py
+                import glob, os, plistlib, shutil, sys, lief
+
+                def add_rpath(binary, rpath):
+                    existing = {
+                        cmd.path for cmd in binary.commands
+                        if cmd.command == lief.MachO.LoadCommand.TYPE.RPATH
+                    }
+                    if rpath not in existing:
+                        binary.add(lief.MachO.RPathCommand(rpath))
+
+                def ensure_dylib(binary, load_path):
+                    if not any(lib.name == load_path for lib in binary.libraries):
+                        binary.add_library(load_path)
+
+                def patch_macho(path, load_paths):
+                    fat = lief.MachO.parse(path)
+                    if fat is None:
+                        return
+                    binaries = list(fat) if hasattr(fat, "__iter__") else [fat]
+                    changed = False
+                    for b in binaries:
+                        add_rpath(b, "@executable_path/Frameworks")
+                        add_rpath(b, "@loader_path/Frameworks")
+                        for lp in load_paths:
+                            ensure_dylib(b, lp)
+                        changed = True
+                    if changed:
+                        fat.write(path)
+
+                def main():
+                    mode = sys.argv[1]          # "sideload" or "noplugins"
+                    in_ipa = sys.argv[2]
+                    out_ipa = sys.argv[3]
+                    dup_bundle_id = sys.argv[4]
+                    dup_name = sys.argv[5]
+                    dylib_paths = sys.argv[6:]
+
+                    work = "/tmp/ipa_work"
+                    shutil.rmtree(work, ignore_errors=True)
+                    os.makedirs(work, exist_ok=True)
+
+                    os.system(f'unzip -qo "{in_ipa}" -d "{work}"')
+                    apps = glob.glob(os.path.join(work, "Payload", "*.app"))
+                    if not apps:
+                        raise SystemExit("Payload/*.app not found")
+                    app_dir = apps[0]
+                    app_name = os.path.splitext(os.path.basename(app_dir))[0]
+                    main_bin = os.path.join(app_dir, app_name)
+                    info_plist = os.path.join(app_dir, "Info.plist")
+
+                    # Update Info.plist
+                    with open(info_plist, "rb") as f:
+                        plist = plistlib.load(f)
+                    if dup_name:
+                        plist["CFBundleDisplayName"] = dup_name
+                        plist["CFBundleName"] = dup_name
+                    if mode == "noplugins" and dup_bundle_id:
+                        plist["CFBundleIdentifier"] = dup_bundle_id
+                    plist["MinimumOSVersion"] = "15.0"
+                    with open(info_plist, "wb") as f:
+                        plistlib.dump(plist, f)
+
+                    # Copy RyukGram.bundle if present
+                    bundle_src = "packages/RyukGram.bundle"
+                    if os.path.isdir(bundle_src):
+                        dst_bundle = os.path.join(app_dir, "RyukGram.bundle")
+                        shutil.rmtree(dst_bundle, ignore_errors=True)
+                        shutil.copytree(bundle_src, dst_bundle)
+
+                    # Copy dylibs to Frameworks/
+                    fw_dir = os.path.join(app_dir, "Frameworks")
+                    os.makedirs(fw_dir, exist_ok=True)
+                    load_paths = []
+                    for d in dylib_paths:
+                        if not d or not os.path.exists(d):
+                            continue
+                        base = os.path.basename(d)
+                        shutil.copy2(d, os.path.join(fw_dir, base))
+                        load_paths.append(f"@rpath/{base}")
+
+                    # Extensions handling
+                    if mode == "sideload":
+                        appex_src = "extensions/OpenInstagramSafariExtension.appex"
+                        if os.path.isdir(appex_src):
+                            plugins_dir = os.path.join(app_dir, "PlugIns")
+                            os.makedirs(plugins_dir, exist_ok=True)
+                            dst_appex = os.path.join(plugins_dir, "OpenInstagramSafariExtension.appex")
+                            shutil.rmtree(dst_appex, ignore_errors=True)
+                            shutil.copytree(appex_src, dst_appex)
+                    else:
+                        for root, dirs, _ in os.walk(app_dir):
+                            for d in list(dirs):
+                                if d.endswith(".appex"):
+                                    shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+                                    dirs.remove(d)
+
+                    # Inject into main binary
+                    if os.path.exists(main_bin) and load_paths:
+                        patch_macho(main_bin, load_paths)
+
+                    # Repack IPA
+                    tmp_zip = "/tmp/repacked.ipa"
+                    if os.path.exists(tmp_zip):
+                        os.remove(tmp_zip)
+                    rc = os.system(f'(cd "{work}" && zip -qr -9 "{tmp_zip}" Payload)')
+                    if rc != 0:
+                        raise SystemExit("Failed to repack IPA")
+                    os.makedirs(os.path.dirname(out_ipa), exist_ok=True)
+                    shutil.move(tmp_zip, out_ipa)
+
+                if __name__ == "__main__":
+                    main()
+                PY
+
+            - name: Build sideloaded IPA (lief + zxPluginsInject)
+              if: ${{ inputs.build_sideload }}
+              env:
+                DUP_NAME: ${{ inputs.dup_name }}
+              run: |
+                set -euo pipefail
+                rm -f packages/RyukGram-sideloaded.ipa
+                OUT_NAME="packages/RyukGram_sideload_v${VERSION}_IG${IG_VER}.ipa"
+                python3 /tmp/patch_ipa.py \
+                  sideload \
+                  packages/com.burbn.instagram.ipa \
+                  "$OUT_NAME" \
+                  "" \
+                  "$DUP_NAME" \
+                  packages/RyukGram.dylib \
+                  packages/zxPluginsInject.dylib
+                ls -la packages
+
+            - name: Build no-plugins IPA (lief + NoPluginsPatch, appex stripped)
+              if: ${{ inputs.build_noplugins }}
+              env:
+                DUP_ID: ${{ inputs.dup_bundle_id }}
+                DUP_NAME: ${{ inputs.dup_name }}
+              run: |
+                set -euo pipefail
+                rm -f packages/RyukGram-noplugins.ipa
+                OUT="RyukGram_noplugins_v${VERSION}_IG${IG_VER}.ipa"
+                [ -n "$DUP_ID" ] && OUT="RyukGram_noplugins_v${VERSION}_IG${IG_VER}-dup.ipa"
+                python3 /tmp/patch_ipa.py \
+                  noplugins \
+                  packages/com.burbn.instagram.ipa \
+                  "packages/${OUT}" \
+                  "$DUP_ID" \
+                  "$DUP_NAME" \
+                  packages/RyukGram.dylib \
+                  packages/NoPluginsPatch.dylib
+                ls -la packages
+
+            - name: Package Built IPA as Artifact
+              id: package_ipa
+              if: ${{ success() }}
+              run: |
+                set -euo pipefail
+
+                IPA_PATH="$(find . -maxdepth 4 -name '*.ipa' -type f -size +1M -print0 2>/dev/null \
+                  | xargs -0 ls -t 2>/dev/null | head -n 1 || true)"
+
+                if [ -z "${IPA_PATH:-}" ] || [ ! -s "$IPA_PATH" ]; then
+                  echo "::error::Derlenmis veya hazirlanmis gecerli bir .ipa dosyasi bulunamadi!"
+                  exit 1
+                fi
+
+                unzip -tq "$IPA_PATH" >/dev/null
+
+                rm -rf dispatch_bundle
+                mkdir -p dispatch_bundle
+                cp "$IPA_PATH" dispatch_bundle/package.ipa
+
+                echo "FOUND_IPA=$IPA_PATH" >> "$GITHUB_ENV"
+                echo "Paketlenecek IPA: $IPA_PATH"
+
+            - name: Upload IPA Artifact (No Release Created)
+              if: ${{ success() && inputs.upload_artifact }}
+              uses: actions/upload-artifact@v4
+              with:
+                name: built-ipa-package
+                path: dispatch_bundle/package.ipa
+                if-no-files-found: error
+
+            - name: Dispatch IPA to Central Repo
+              if: ${{ success() }}
+              env:
+                CENTRAL_TOKEN: ${{ secrets.CENTRAL_DISPATCH_TOKEN }}
+                CENTRAL_REPO: "exotikbenutzer/edelsigner"
+                SOURCE_REPO: ${{ github.repository }}
+                SOURCE_RUN_ID: ${{ github.run_id }}
+                ARTIFACT_NAME: "built-ipa-package"
+                APP_SLUG: ""
+                INJECT_FBP: "false"
+                INJECT_ZX: "false"
+                SIGN_TARGET: "both"
+              run: |
+                set -euo pipefail
+
+                if [ -z "${CENTRAL_TOKEN:-}" ]; then
+                  echo "::error::CENTRAL_DISPATCH_TOKEN secret'i bu repoda tanimli degil! (fork'lara secret kopyalanmaz)"
+                  exit 1
+                fi
+
+                if [[ "$CENTRAL_REPO" != */* ]] || [[ "$CENTRAL_REPO" == *"KULLANICI_ADIN"* ]]; then
+                  echo "::error::CENTRAL_REPO degerini 'kullanici/repo' formatinda guncelleyin!"
+                  exit 1
+                fi
+
+                echo "Token turu: ${CENTRAL_TOKEN%%_*} (ghp = classic, github = fine-grained)"
+
+                PAYLOAD="$(jq -n -c \
+                  --arg source_repo "$SOURCE_REPO" \
+                  --arg source_run_id "$SOURCE_RUN_ID" \
+                  --arg artifact_name "$ARTIFACT_NAME" \
+                  --arg app_slug "$APP_SLUG" \
+                  --arg sign_target "${SIGN_TARGET:-both}" \
+                  --argjson fbp "$( [ "$INJECT_FBP" = "true" ] && echo true || echo false )" \
+                  --argjson zx "$( [ "$INJECT_ZX" = "true" ] && echo true || echo false )" \
+                  '{event_type: "ipa-ready", client_payload: {
+                      source_repo: $source_repo,
+                      source_run_id: $source_run_id,
+                      artifact_name: $artifact_name,
+                      app_slug: $app_slug,
+                      inject_fbp_notify_bridge: $fbp,
+                      inject_zx_plugins: $zx,
+                      sign_target: $sign_target }}')"
+
+                API="https://api.github.com"
+                HDRS=(-H "Authorization: Bearer ${CENTRAL_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+
+                CHECK_CODE="$(curl -sS --max-time 30 "${HDRS[@]}" -o "$RUNNER_TEMP/repo_check.json" -w "%{http_code}" "${API}/repos/${CENTRAL_REPO}" || true)"
+                echo "Repo erisim kontrolu: HTTP ${CHECK_CODE}"
+                if [ "$CHECK_CODE" = "200" ]; then
+                  echo "Token izinleri (repo uzerinde): $(jq -c '.permissions' "$RUNNER_TEMP/repo_check.json")"
+                else
+                  echo "::warning::Token ana repoya erisemiyor (HTTP ${CHECK_CODE})."
+                fi
+
+                RESP_FILE="$RUNNER_TEMP/dispatch_out.txt"
+                HDR_FILE="$RUNNER_TEMP/dispatch_headers.txt"
+                HTTP_CODE="$(curl -sS --max-time 30 -X POST "${HDRS[@]}" \
+                  -D "$HDR_FILE" -o "$RESP_FILE" -w "%{http_code}" \
+                  "${API}/repos/${CENTRAL_REPO}/dispatches" \
+                  -d "$PAYLOAD")"
+
+                echo "HTTP_CODE=${HTTP_CODE}"
+                cat "$RESP_FILE" || true
+                echo ""
+                grep -i -E '^(x-accepted-github-permissions|x-github-sso|github-authentication-token-expiration):' "$HDR_FILE" || true
+                test "$HTTP_CODE" = "204"
+
+                echo "Ana repo tetiklendi: ${CENTRAL_REPO} (kaynak run_id=${SOURCE_RUN_ID})"
