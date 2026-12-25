@@ -220,16 +220,16 @@ jobs:
                   STAGE="$(mktemp -d)"
                   unzip -qo -j packages/com.burbn.instagram.ipa "$PLIST" -d "$STAGE"
                   IPA_VER="$(python3 - "$STAGE/Info.plist" <<'PY'
-import plistlib, sys
-try:
-    with open(sys.argv[1], "rb") as f:
-        data = plistlib.load(f)
-    ver = data.get("CFBundleShortVersionString") or data.get("CFBundleVersion") or ""
-    print(ver)
-except Exception:
-    pass
-PY
-)"
+                import plistlib, sys
+                try:
+                    with open(sys.argv[1], "rb") as f:
+                        data = plistlib.load(f)
+                    ver = data.get("CFBundleShortVersionString") or data.get("CFBundleVersion") or ""
+                    print(ver)
+                except Exception:
+                    pass
+                PY
+                  )"
                   rm -rf "$STAGE"
                 fi
                 if [ -n "$IPA_VER" ]; then
