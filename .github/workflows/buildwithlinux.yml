@@ -78,7 +78,7 @@ jobs:
                 fi
 
             - name: Checkout
-              uses: actions/checkout@v7
+              uses: actions/checkout@v4
 
             - name: Set up Python
               uses: actions/setup-python@v5
@@ -110,11 +110,15 @@ jobs:
                 [ -n "$TAG" ] || { echo "::error::Could not resolve release tag."; exit 1; }
                 VERSION="${TAG#v}"
                 SUF=""; [ "$INPUT_TARGET" = "410" ] && SUF="-410"
-                echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-                echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-                echo "TAG=${TAG}" >> "$GITHUB_ENV"
-                echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
-                echo "SUF=${SUF}" >> "$GITHUB_ENV"
+                {
+                  echo "tag=${TAG}"
+                  echo "version=${VERSION}"
+                } >> "$GITHUB_OUTPUT"
+                {
+                  echo "TAG=${TAG}"
+                  echo "VERSION=${VERSION}"
+                  echo "SUF=${SUF}"
+                } >> "$GITHUB_ENV"
                 echo "Using release tag: ${TAG} (version ${VERSION}${SUF})"
 
             - name: Download release assets (rootless deb + injection dylibs)
@@ -131,7 +135,7 @@ jobs:
                   DEBP="RyukGram_*_rootless.deb"
                 fi
                 gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets --pattern "$DEBP"
-                DEB="$(ls -t release-assets/$DEBP 2>/dev/null | head -n1 || true)"
+                DEB="$(find release-assets -maxdepth 1 -type f -name "$DEBP" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
                 [ -n "$DEB" ] || { echo "::error::Rootless .deb ($DEBP) not found in release $TAG."; exit 1; }
                 echo "DEB=${DEB}" >> "$GITHUB_ENV"
 
@@ -142,7 +146,7 @@ jobs:
                 if [ "${{ inputs.build_sideload }}" = "true" ]; then
                   gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets \
                     --pattern "zxPluginsInject_v*.dylib"
-                  ZX_DYLIB="$(ls -t release-assets/zxPluginsInject_v*.dylib 2>/dev/null | head -n1 || true)"
+                  ZX_DYLIB="$(find release-assets -maxdepth 1 -type f -name 'zxPluginsInject_v*.dylib' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
                   [ -n "$ZX_DYLIB" ] || { echo "::error::zxPluginsInject dylib not found in release $TAG (enable include_zxinject when releasing)."; exit 1; }
                   echo "ZX_DYLIB=${ZX_DYLIB}" >> "$GITHUB_ENV"
                 fi
@@ -150,12 +154,12 @@ jobs:
                 if [ "${{ inputs.build_noplugins }}" = "true" ]; then
                   gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir release-assets \
                     --pattern "NoPluginsPatch_v*.dylib"
-                  NP_DYLIB="$(ls -t release-assets/NoPluginsPatch_v*.dylib 2>/dev/null | head -n1 || true)"
+                  NP_DYLIB="$(find release-assets -maxdepth 1 -type f -name 'NoPluginsPatch_v*.dylib' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
                   [ -n "$NP_DYLIB" ] || { echo "::error::NoPluginsPatch dylib not found in release $TAG (enable include_noplugins_patch when releasing)."; exit 1; }
                   echo "NP_DYLIB=${NP_DYLIB}" >> "$GITHUB_ENV"
                 fi
 
-                ls -la release-assets
+                find release-assets -maxdepth 1 -type f -printf '%f\n' | sort
 
             - name: Extract dylib + bundle from rootless deb & normalize install names
               run: |
@@ -209,8 +213,8 @@ jobs:
                 PY
 
                 rm -rf "$STAGE"
-                ls -la packages
-                ls -la packages/RyukGram.bundle | head -20
+                find packages -maxdepth 2 -printf '%p\n' | sort
+                find packages/RyukGram.bundle -maxdepth 1 -printf '%f\n' | sort | head -20
 
             - name: Prepare Instagram IPA
               env:
@@ -245,7 +249,7 @@ jobs:
                   echo "::warning::Could not read the version from the IPA; keeping IG_VER=${IG_VER}"
                 fi
 
-                ls -la packages
+                find packages -maxdepth 1 -printf '%p\n' | sort
 
             - name: Patch helper (lief + plistlib)
               run: |
@@ -399,7 +403,7 @@ jobs:
                   "$DUP_NAME" \
                   packages/RyukGram.dylib \
                   packages/zxPluginsInject.dylib
-                ls -la packages
+                find packages -maxdepth 1 -printf '%p\n' | sort
 
             - name: Build no-plugins IPA (lief + NoPluginsPatch, appex stripped)
               if: ${{ inputs.build_noplugins }}
@@ -419,7 +423,7 @@ jobs:
                   "$DUP_NAME" \
                   packages/RyukGram.dylib \
                   packages/NoPluginsPatch.dylib
-                ls -la packages
+                find packages -maxdepth 1 -printf '%p\n' | sort
 
             - name: Package Built IPA as Artifact
               id: package_ipa
@@ -427,8 +431,8 @@ jobs:
               run: |
                 set -euo pipefail
 
-                IPA_PATH="$(find . -maxdepth 4 -name '*.ipa' -type f -size +1M -print0 2>/dev/null \
-                  | xargs -0 ls -t 2>/dev/null | head -n 1 || true)"
+                IPA_PATH="$(find . -maxdepth 4 -name '*.ipa' -type f -size +1M -printf '%T@ %p\n' 2>/dev/null \
+                  | sort -nr | head -n1 | cut -d' ' -f2-)"
 
                 if [ -z "${IPA_PATH:-}" ] || [ ! -s "$IPA_PATH" ]; then
                   echo "::error::Derlenmis veya hazirlanmis gecerli bir .ipa dosyasi bulunamadi!"
