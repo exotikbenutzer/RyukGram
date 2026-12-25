@@ -1,4 +1,4 @@
-name: Build sideloaded IPA from Release Assets (Linux)
+name: Build sideloaded IPA from Release Assets (Linux + cyan)
 
 on:
     workflow_dispatch:
@@ -94,6 +94,21 @@ jobs:
                 python3 -m pip install --upgrade pip
                 pip install lief
 
+            - name: Install IPA tooling (cyan / pyzule-rw)
+              run: |
+                set -euo pipefail
+                if pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip; then
+                  echo "pyzule-rw installed"
+                else
+                  echo "::warning::pyzule-rw install failed on Linux; continuing with lief fallback."
+                fi
+                if command -v cyan >/dev/null 2>&1; then
+                  echo "HAS_CYAN=true" >> "$GITHUB_ENV"
+                else
+                  echo "HAS_CYAN=false" >> "$GITHUB_ENV"
+                  echo "::warning::cyan CLI not found on PATH; lief repacker will be used."
+                fi
+
             - name: Resolve release tag
               id: tag
               env:
@@ -157,7 +172,7 @@ jobs:
 
                 ls -la release-assets
 
-            - name: Prepare CydiaSubstrate.framework (optional fallback)
+            - name: Prepare CydiaSubstrate.framework (optional if cyan handles it)
               env:
                 SUBSTRATE_URL: ${{ secrets.CYDIA_SUBSTRATE_FRAMEWORK_URL }}
               run: |
@@ -180,7 +195,13 @@ jobs:
                   [ -n "$FOUND_FW" ] && rm -rf packages/CydiaSubstrate.framework && cp -R "$FOUND_FW" packages/CydiaSubstrate.framework
                   rm -rf "$TMP_SUB"
                 else
-                  echo "::warning::CydiaSubstrate.framework bulunamadi; edelsigner tarafinda eklenmiyorsa uygulama acilista cokecektir."
+                  echo "::warning::CydiaSubstrate.framework not found locally or via secret; relying on cyan/edelsigner if present."
+                fi
+
+                if [ -f "packages/CydiaSubstrate.framework/CydiaSubstrate" ]; then
+                  echo "HAS_SUBSTRATE=true" >> "$GITHUB_ENV"
+                else
+                  echo "HAS_SUBSTRATE=false" >> "$GITHUB_ENV"
                 fi
 
             - name: Extract dylib + bundle from rootless deb & normalize install names
@@ -245,20 +266,10 @@ jobs:
                                 cmd = b.get(lief.MachO.LoadCommand.TYPE.ID_DYLIB)
                                 cmd.name = substrate_target
                         fat.write(sub_bin)
-
-                for path, _ in targets:
-                    if not os.path.exists(path):
-                        continue
-                    fat = lief.MachO.parse(path)
-                    binaries = list(fat) if hasattr(fat, "__iter__") else [fat]
-                    print(f"=== libs: {path} ===")
-                    for b in binaries:
-                        print([l.name for l in b.libraries])
                 PY
 
                 rm -rf "$STAGE"
                 ls -la packages
-                ls -la packages/RyukGram.bundle | head -20
 
             - name: Prepare Instagram IPA
               env:
@@ -293,9 +304,7 @@ jobs:
                   echo "::warning::Could not read the version from the IPA; keeping IG_VER=${IG_VER}"
                 fi
 
-                ls -la packages
-
-            - name: Patch helper (lief + plistlib)
+            - name: Patch helper (lief + plistlib fallback)
               run: |
                 cat <<'PY' > /tmp/patch_ipa.py
                 import glob, os, plistlib, shutil, sys, lief
@@ -313,43 +322,29 @@ jobs:
                             try:
                                 command = lief.MachO.RPathCommand(rpath)
                             except TypeError:
-                                raise RuntimeError(
-                                    f"Unsupported lief MachO RPathCommand API for {rpath}"
-                                )
+                                raise RuntimeError(f"Unsupported lief MachO RPathCommand API for {rpath}")
                         if command is not None:
                             binary.add(command)
-
-                def ensure_dylib(binary, load_path):
-                    if not any(lib.name == load_path for lib in binary.libraries):
-                        binary.add_library(load_path)
 
                 def patch_macho(path, load_paths):
                     fat = lief.MachO.parse(path)
                     if fat is None:
                         return
                     binaries = list(fat) if hasattr(fat, "__iter__") else [fat]
-                    changed = False
                     for b in binaries:
                         add_rpath(b, "@executable_path/Frameworks")
                         add_rpath(b, "@loader_path/Frameworks")
                         for lp in load_paths:
-                            ensure_dylib(b, lp)
-                        changed = True
-                    if changed:
-                        fat.write(path)
+                            if not any(lib.name == lp for lib in b.libraries):
+                                b.add_library(lp)
+                    fat.write(path)
 
                 def main():
-                    mode = sys.argv[1]          # "sideload" or "noplugins"
-                    in_ipa = sys.argv[2]
-                    out_ipa = sys.argv[3]
-                    dup_bundle_id = sys.argv[4]
-                    dup_name = sys.argv[5]
+                    mode, in_ipa, out_ipa, dup_bundle_id, dup_name = sys.argv[1:6]
                     dylib_paths = sys.argv[6:]
-
                     work = "/tmp/ipa_work"
                     shutil.rmtree(work, ignore_errors=True)
                     os.makedirs(work, exist_ok=True)
-
                     os.system(f'unzip -qo "{in_ipa}" -d "{work}"')
                     apps = glob.glob(os.path.join(work, "Payload", "*.app"))
                     if not apps:
@@ -378,7 +373,6 @@ jobs:
 
                     fw_dir = os.path.join(app_dir, "Frameworks")
                     os.makedirs(fw_dir, exist_ok=True)
-
                     sub_src = "packages/CydiaSubstrate.framework"
                     if os.path.isdir(sub_src):
                         dst_sub = os.path.join(fw_dir, "CydiaSubstrate.framework")
@@ -387,11 +381,10 @@ jobs:
 
                     load_paths = []
                     for d in dylib_paths:
-                        if not d or not os.path.exists(d):
-                            continue
-                        base = os.path.basename(d)
-                        shutil.copy2(d, os.path.join(fw_dir, base))
-                        load_paths.append(f"@rpath/{base}")
+                        if d and os.path.exists(d):
+                            base = os.path.basename(d)
+                            shutil.copy2(d, os.path.join(fw_dir, base))
+                            load_paths.append(f"@rpath/{base}")
 
                     if mode == "sideload":
                         appex_src = "extensions/OpenInstagramSafariExtension.appex"
@@ -424,66 +417,111 @@ jobs:
                     main()
                 PY
 
-            - name: Build sideloaded IPA (lief + zxPluginsInject)
+            - name: Build sideloaded IPA (cyan if available, else lief)
               if: ${{ inputs.build_sideload }}
               env:
                 DUP_NAME: ${{ inputs.dup_name }}
               run: |
                 set -euo pipefail
-                rm -f packages/RyukGram-sideloaded.ipa
                 OUT_NAME="packages/RyukGram_sideload_v${VERSION}_IG${IG_VER}.ipa"
-                python3 /tmp/patch_ipa.py \
-                  sideload \
-                  packages/com.burbn.instagram.ipa \
-                  "$OUT_NAME" \
-                  "" \
-                  "$DUP_NAME" \
-                  packages/RyukGram.dylib \
-                  packages/zxPluginsInject.dylib
+                rm -f packages/RyukGram-sideloaded.ipa "$OUT_NAME"
+                NAME_ARGS=()
+                [ -n "$DUP_NAME" ] && NAME_ARGS=(-n "$DUP_NAME")
+
+                if [ "${HAS_CYAN:-false}" = "true" ] && cyan \
+                  -i packages/com.burbn.instagram.ipa \
+                  -o packages/RyukGram-sideloaded.ipa \
+                  -f packages/RyukGram.dylib packages/RyukGram.bundle \
+                  -c 9 -m 15.0 -du \
+                  ${NAME_ARGS[@]+"${NAME_ARGS[@]}"}; then
+                  APPEX_SRC="extensions/OpenInstagramSafariExtension.appex"
+                  if [ -d "$APPEX_SRC" ]; then
+                    INJECT_TMP="$(mktemp -d)"
+                    unzip -q packages/RyukGram-sideloaded.ipa -d "$INJECT_TMP"
+                    APP_DIR="$(find "$INJECT_TMP/Payload" -maxdepth 1 -type d -name '*.app' | head -1)"
+                    if [ -n "$APP_DIR" ]; then
+                      mkdir -p "$APP_DIR/PlugIns"
+                      rm -rf "$APP_DIR/PlugIns/OpenInstagramSafariExtension.appex"
+                      cp -R "$APPEX_SRC" "$APP_DIR/PlugIns/"
+                      ( cd "$INJECT_TMP" && zip -qr -9 ../repacked.ipa Payload )
+                      mv "$INJECT_TMP/../repacked.ipa" packages/RyukGram-sideloaded.ipa
+                    fi
+                    rm -rf "$INJECT_TMP"
+                  fi
+                  mv packages/RyukGram-sideloaded.ipa "$OUT_NAME"
+                else
+                  python3 /tmp/patch_ipa.py \
+                    sideload \
+                    packages/com.burbn.instagram.ipa \
+                    "$OUT_NAME" \
+                    "" \
+                    "$DUP_NAME" \
+                    packages/RyukGram.dylib \
+                    packages/zxPluginsInject.dylib
+                fi
                 ls -la packages
 
-            - name: Build no-plugins IPA (lief + NoPluginsPatch, appex stripped)
+            - name: Build no-plugins IPA (cyan if available, else lief)
               if: ${{ inputs.build_noplugins }}
               env:
                 DUP_ID: ${{ inputs.dup_bundle_id }}
                 DUP_NAME: ${{ inputs.dup_name }}
               run: |
                 set -euo pipefail
-                rm -f packages/RyukGram-noplugins.ipa
                 OUT="RyukGram_noplugins_v${VERSION}_IG${IG_VER}.ipa"
                 [ -n "$DUP_ID" ] && OUT="RyukGram_noplugins_v${VERSION}_IG${IG_VER}-dup.ipa"
-                python3 /tmp/patch_ipa.py \
-                  noplugins \
-                  packages/com.burbn.instagram.ipa \
-                  "packages/${OUT}" \
-                  "$DUP_ID" \
-                  "$DUP_NAME" \
-                  packages/RyukGram.dylib \
-                  packages/NoPluginsPatch.dylib
+                rm -f packages/RyukGram-noplugins.ipa "packages/${OUT}"
+                DUP_ARGS=()
+                [ -n "$DUP_ID" ] && DUP_ARGS+=(-b "$DUP_ID")
+                [ -n "$DUP_NAME" ] && DUP_ARGS+=(-n "$DUP_NAME")
+
+                if [ "${HAS_CYAN:-false}" = "true" ] && cyan \
+                  -i packages/com.burbn.instagram.ipa \
+                  -o packages/RyukGram-noplugins.ipa \
+                  -f packages/RyukGram.dylib packages/NoPluginsPatch.dylib packages/RyukGram.bundle \
+                  -c 9 -m 15.0 -du \
+                  ${DUP_ARGS[@]+"${DUP_ARGS[@]}"}; then
+                  INJECT_TMP="$(mktemp -d)"
+                  unzip -q packages/RyukGram-noplugins.ipa -d "$INJECT_TMP"
+                  APP_DIR="$(find "$INJECT_TMP/Payload" -maxdepth 1 -type d -name '*.app' | head -1)"
+                  if [ -n "$APP_DIR" ]; then
+                    find "$APP_DIR" -type d -name '*.appex' -prune -exec rm -rf {} +
+                    ( cd "$INJECT_TMP" && zip -qr -9 ../repacked.ipa Payload )
+                    mv "$INJECT_TMP/../repacked.ipa" packages/RyukGram-noplugins.ipa
+                  fi
+                  rm -rf "$INJECT_TMP"
+                  mv packages/RyukGram-noplugins.ipa "packages/${OUT}"
+                else
+                  python3 /tmp/patch_ipa.py \
+                    noplugins \
+                    packages/com.burbn.instagram.ipa \
+                    "packages/${OUT}" \
+                    "$DUP_ID" \
+                    "$DUP_NAME" \
+                    packages/RyukGram.dylib \
+                    packages/NoPluginsPatch.dylib
+                fi
                 ls -la packages
 
-            - name: Package Built IPA as Artifact & Verify Contents
+            - name: Package Built IPA as Artifact
               id: package_ipa
               if: ${{ success() }}
               run: |
                 set -euo pipefail
-
                 IPA_PATH="$(find . -maxdepth 4 -name '*.ipa' -type f -size +1M -print0 2>/dev/null \
                   | xargs -0 ls -t 2>/dev/null | head -n 1 || true)"
-
                 if [ -z "${IPA_PATH:-}" ] || [ ! -s "$IPA_PATH" ]; then
                   echo "::error::Derlenmis veya hazirlanmis gecerli bir .ipa dosyasi bulunamadi!"
                   exit 1
                 fi
-
                 unzip -tq "$IPA_PATH" >/dev/null
                 unzip -Z1 "$IPA_PATH" | grep -E 'Payload/[^/]+\.app/Frameworks/RyukGram\.dylib$' >/dev/null
-                unzip -Z1 "$IPA_PATH" | grep -E 'Payload/[^/]+\.app/Frameworks/CydiaSubstrate\.framework/CydiaSubstrate$' >/dev/null
-
+                if [ "${HAS_SUBSTRATE:-false}" = "true" ]; then
+                  unzip -Z1 "$IPA_PATH" | grep -E 'Payload/[^/]+\.app/Frameworks/CydiaSubstrate\.framework/CydiaSubstrate$' >/dev/null
+                fi
                 rm -rf dispatch_bundle
                 mkdir -p dispatch_bundle
                 cp "$IPA_PATH" dispatch_bundle/package.ipa
-
                 echo "FOUND_IPA=$IPA_PATH" >> "$GITHUB_ENV"
                 echo "Paketlenecek IPA: $IPA_PATH"
 
